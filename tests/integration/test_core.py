@@ -446,3 +446,49 @@ class TestGetSourceIds:
                 ids = await core.get_source_ids("nb_123")
 
             assert ids == []
+
+
+class TestCrossDomainCookiePreservation:
+    """Tests for cookie preservation during cross-domain redirects."""
+
+    @pytest.mark.asyncio
+    async def test_cookies_preserved_on_cross_domain_redirect(self, auth_tokens):
+        """Verify cookies persist when redirecting from notebooklm to accounts.google.com."""
+        async with NotebookLMClient(auth_tokens) as client:
+            core = client._core
+            http_client = core._http_client
+
+            # Set initial sentinel cookie in the jar
+            http_client.cookies.set("REDIRECT_SENTINEL", "survives_refresh", domain=".google.com")
+
+            # Simulate what happens during a redirect: update_auth_headers merges new cookies
+            # without wiping existing ones (like refreshed SID from accounts.google.com)
+            core.update_auth_headers()
+
+            # Verify original cookies are still present (not wiped)
+            # httpx.Cookies.get() returns None if cookie not found
+            assert (
+                http_client.cookies.get("REDIRECT_SENTINEL", domain=".google.com")
+                == "survives_refresh"
+            )
+
+    @pytest.mark.asyncio
+    async def test_update_auth_headers_merges_not_replaces(self, auth_tokens):
+        """Verify update_auth_headers merges new cookies, preserving live redirect cookies."""
+        async with NotebookLMClient(auth_tokens) as client:
+            core = client._core
+            http_client = core._http_client
+
+            # Simulate a live cookie received from accounts.google.com redirect
+            http_client.cookies.set(
+                "__Secure-1PSIDRTS", "redirect_refreshed_value", domain=".google.com"
+            )
+
+            # Now update auth headers (simulating a token refresh)
+            core.update_auth_headers()
+
+            # The EXACT value should still be there (merged, not replaced)
+            assert (
+                http_client.cookies.get("__Secure-1PSIDRTS", domain=".google.com")
+                == "redirect_refreshed_value"
+            )

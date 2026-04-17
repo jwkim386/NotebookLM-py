@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .auth import AuthTokens
+from .auth import AuthTokens, save_cookies_to_storage
 from .rpc import (
     BATCHEXECUTE_URL,
     AuthError,
@@ -128,6 +128,8 @@ class ClientCore:
         """Open the HTTP client connection.
 
         Called automatically by NotebookLMClient.__aenter__.
+        Uses httpx.Cookies jar to properly handle cross-domain redirects
+        (e.g., to accounts.google.com for auth token refresh).
         """
         if self._http_client is None:
             # Use granular timeouts: shorter connect timeout helps detect network issues
@@ -138,11 +140,13 @@ class ClientCore:
                 write=self._timeout,
                 pool=self._timeout,
             )
+            # Build cookies jar for cross-domain redirect support
+            cookies = self._build_cookies_jar()
             self._http_client = httpx.AsyncClient(
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                    "Cookie": self.auth.cookie_header,
                 },
+                cookies=cookies,
                 timeout=timeout,
             )
 
@@ -152,6 +156,8 @@ class ClientCore:
         Called automatically by NotebookLMClient.__aexit__.
         """
         if self._http_client:
+            # Sync any newly refreshed tokens back to disk so they survive CLI restarts
+            save_cookies_to_storage(self._http_client.cookies, self.auth.storage_path)
             await self._http_client.aclose()
             self._http_client = None
 
@@ -161,17 +167,48 @@ class ClientCore:
         return self._http_client is not None
 
     def update_auth_headers(self) -> None:
-        """Update HTTP client headers with current auth tokens.
+        """Update HTTP client cookies with current auth tokens.
 
         Call this after modifying auth tokens (e.g., after refresh_auth())
         to ensure the HTTP client uses the updated credentials.
+        Uses httpx.Cookies jar to properly handle cross-domain redirects.
+
+        Note: This method MERGES new cookies into the existing jar rather
+        than replacing it, so that live cookies received from Google during
+        redirects (e.g., refreshed SID tokens) are preserved.
 
         Raises:
             RuntimeError: If client is not initialized.
         """
         if not self._http_client:
             raise RuntimeError("Client not initialized. Use 'async with' context.")
-        self._http_client.headers["Cookie"] = self.auth.cookie_header
+
+        # Merge new cookies into existing jar to preserve any live cookies
+        # received during redirects (e.g., refreshed tokens from accounts.google.com)
+        for name, value in self.auth.cookies.items():
+            self._http_client.cookies.set(name, value, domain=".google.com")
+
+    def _build_cookies_jar(self) -> httpx.Cookies:
+        """Build an httpx.Cookies jar from auth tokens.
+
+        Uses the actual domains from storage_state.json if available, otherwise
+        falls back to .google.com for inline env vars.
+
+        Returns:
+            httpx.Cookies jar populated with auth cookies.
+        """
+        # If we have a physical storage path, reconstruct the perfect jar with original domains
+        if getattr(self.auth, "storage_path", None) and self.auth.storage_path.exists():
+            from .auth import build_httpx_cookies_from_storage
+
+            return build_httpx_cookies_from_storage(self.auth.storage_path)
+
+        cookies = httpx.Cookies()
+        for name, value in self.auth.cookies.items():
+            # Use .google.com domain to cover all subdomains including
+            # accounts.google.com (used for token refresh redirects)
+            cookies.set(name, value, domain=".google.com")
+        return cookies
 
     def _build_url(self, rpc_method: RPCMethod, source_path: str = "/") -> str:
         """Build the batchexecute URL for an RPC call.

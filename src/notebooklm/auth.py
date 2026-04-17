@@ -51,6 +51,7 @@ ALLOWED_COOKIE_DOMAINS = {
     ".google.com",
     "notebooklm.google.com",
     ".googleusercontent.com",
+    "accounts.google.com",  # Required for token refresh redirects
 }
 
 # Regional Google ccTLDs where Google may set auth cookies
@@ -154,6 +155,7 @@ class AuthTokens:
     cookies: dict[str, str]
     csrf_token: str
     session_id: str
+    storage_path: Path | None = None
 
     @property
     def cookie_header(self) -> str:
@@ -200,7 +202,12 @@ class AuthTokens:
             path = get_storage_path(profile=profile)
         cookies = load_auth_from_storage(path)
         csrf_token, session_id = await fetch_tokens(cookies)
-        return cls(cookies=cookies, csrf_token=csrf_token, session_id=session_id)
+        return cls(
+            cookies=cookies,
+            csrf_token=csrf_token,
+            session_id=session_id,
+            storage_path=path,
+        )
 
 
 def _is_google_domain(domain: str) -> bool:
@@ -642,11 +649,161 @@ def load_httpx_cookies(path: Path | None = None) -> "httpx.Cookies":
     return cookies
 
 
+def extract_cookies_with_domains(
+    storage_state: dict[str, Any],
+) -> dict[tuple[str, str], str]:
+    """Extract Google cookies from storage state preserving original domains.
+
+    Unlike extract_cookies_from_storage() which returns a simple dict of
+    name->value, this function returns a dict of (name, domain)->value tuples
+    to preserve the original cookie domains. This is required for building
+    proper httpx.Cookies jars that handle cross-domain redirects correctly.
+
+    Args:
+        storage_state: Parsed JSON from Playwright's storage state file.
+
+    Returns:
+        Dict mapping (cookie_name, domain) tuples to values.
+        Example: {("SID", ".google.com"): "abc123", ("HSID", ".google.com"): "def456"}
+
+    Raises:
+        ValueError: If required cookies (SID) are missing from storage state.
+    """
+    cookie_map: dict[tuple[str, str], str] = {}
+
+    for cookie in storage_state.get("cookies", []):
+        domain = cookie.get("domain", "")
+        name = cookie.get("name")
+        value = cookie.get("value", "")
+
+        if not _is_allowed_auth_domain(domain) or not name or not value:
+            continue
+
+        key = (name, domain)
+        # Prefer .google.com over regional domains
+        if key not in cookie_map:
+            cookie_map[key] = value
+        elif domain == ".google.com":
+            # .google.com takes precedence
+            cookie_map[key] = value
+
+    # Validate required cookies exist (any domain)
+    cookie_names = {name for name, _ in cookie_map}
+    missing = MINIMUM_REQUIRED_COOKIES - cookie_names
+    if missing:
+        raise ValueError(
+            f"Missing required cookies: {missing}\nRun 'notebooklm login' to authenticate."
+        )
+
+    return cookie_map
+
+
+def build_httpx_cookies_from_storage(path: Path | None = None) -> "httpx.Cookies":
+    """Build an httpx.Cookies jar with original domains preserved.
+
+    This function loads cookies from storage and creates a proper httpx.Cookies
+    jar with the original domains intact. This is critical for cross-domain
+    redirects (e.g., to accounts.google.com for token refresh) to work correctly.
+
+    Args:
+        path: Path to storage_state.json. If provided, takes precedence over env vars.
+
+    Returns:
+        httpx.Cookies jar with all cookies set to their original domains.
+
+    Raises:
+        FileNotFoundError: If storage file doesn't exist.
+        ValueError: If required cookies are missing or JSON is malformed.
+    """
+    storage_state = _load_storage_state(path)
+    cookie_map = extract_cookies_with_domains(storage_state)
+
+    cookies = httpx.Cookies()
+    for (name, domain), value in cookie_map.items():
+        cookies.set(name, value, domain=domain)
+
+    return cookies
+
+
+def save_cookies_to_storage(cookie_jar: httpx.Cookies, path: Path | None = None) -> None:
+    """Save an updated httpx.Cookies jar back to Playwright storage_state.json.
+
+    This ensures that when Google issues short-lived token refreshes (e.g.
+    during 302 redirects to accounts.google.com), those updated cookies are
+    serialized back to disk so the session remains valid across CLI invocations.
+
+    If auth was loaded from an environment variable (no file), this is a no-op.
+
+    Args:
+        cookie_jar: The httpx.Cookies object containing the latest cookies.
+        path: Path to storage_state.json. If None, falls back to default.
+    """
+    if (
+        not path
+        and "NOTEBOOKLM_AUTH_JSON" in os.environ
+        and os.environ["NOTEBOOKLM_AUTH_JSON"].strip()
+    ):
+        logger.debug("Skipping cookie sync: Auth loaded from NOTEBOOKLM_AUTH_JSON env var")
+        return
+
+    if not path:
+        from .paths import get_storage_path
+
+        path = get_storage_path()
+
+    if not path.exists():
+        logger.debug("Skipping cookie sync: Storage file not found at %s", path)
+        return
+
+    try:
+        storage_data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("Failed to read storage state for cookie sync: %s", e)
+        return
+
+    if not isinstance(storage_data, dict) or "cookies" not in storage_data:
+        return
+
+    updated_count = 0
+    for stored_cookie in storage_data["cookies"]:
+        name = stored_cookie.get("name")
+        domain = stored_cookie.get("domain", "")
+
+        new_value = None
+        new_expires = None
+        for c in cookie_jar.jar:
+            if c.name == name and (c.domain == domain or c.domain == ".google.com"):
+                new_value = c.value
+                new_expires = c.expires
+                break
+
+        if new_value and stored_cookie.get("value") != new_value:
+            stored_cookie["value"] = new_value
+            if new_expires is not None:
+                stored_cookie["expires"] = new_expires
+            updated_count += 1
+
+    if updated_count > 0:
+        try:
+            temp_path = path.with_suffix(".json.tmp")
+            temp_path.write_text(json.dumps(storage_data, indent=2), encoding="utf-8")
+            temp_path.replace(path)
+            logger.debug("Successfully synced %d refreshed cookies to %s", updated_count, path)
+        except Exception as e:
+            logger.warning("Failed to write updated cookies to %s: %s", path, e)
+            if "temp_path" in locals() and hasattr(temp_path, "unlink"):
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
 async def fetch_tokens(cookies: dict[str, str]) -> tuple[str, str]:
     """Fetch CSRF token and session ID from NotebookLM homepage.
 
     Makes an authenticated request to NotebookLM and extracts the required
-    tokens from the page HTML.
+    tokens from the page HTML. Uses httpx.Cookies() jar to properly handle
+    cross-domain redirects (e.g., to accounts.google.com for token refresh).
 
     Args:
         cookies: Dict of Google auth cookies
@@ -659,12 +816,16 @@ async def fetch_tokens(cookies: dict[str, str]) -> tuple[str, str]:
         ValueError: If tokens cannot be extracted from response
     """
     logger.debug("Fetching CSRF and session tokens from NotebookLM")
-    cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items())
 
-    async with httpx.AsyncClient() as client:
+    # Build httpx.Cookies jar instead of raw header to properly handle
+    # cross-domain redirects (e.g., to accounts.google.com for refresh)
+    cookie_jar = httpx.Cookies()
+    for name, value in cookies.items():
+        cookie_jar.set(name, value, domain=".google.com")
+
+    async with httpx.AsyncClient(cookies=cookie_jar) as client:
         response = await client.get(
             "https://notebooklm.google.com/",
-            headers={"Cookie": cookie_header},
             follow_redirects=True,
             timeout=30.0,
         )
@@ -685,3 +846,54 @@ async def fetch_tokens(cookies: dict[str, str]) -> tuple[str, str]:
 
         logger.debug("Authentication tokens obtained successfully")
         return csrf, session_id
+
+
+async def fetch_tokens_with_domains(path: Path | None = None) -> tuple[str, str]:
+    """Fetch CSRF token and session ID using storage with original domains.
+
+    Loads cookies from storage preserving their original domains and makes
+    an authenticated request. This version is preferred when you need proper
+    cross-domain redirect handling with the original cookie domains intact.
+
+    Args:
+        path: Path to storage_state.json. If provided, takes precedence over env vars.
+
+    Returns:
+        Tuple of (csrf_token, session_id)
+
+    Raises:
+        FileNotFoundError: If storage file doesn't exist.
+        httpx.HTTPError: If request fails.
+        ValueError: If tokens cannot be extracted from response.
+    """
+    logger.debug("Fetching CSRF and session tokens with original cookie domains")
+
+    # Load cookies with original domains preserved
+    cookie_jar = build_httpx_cookies_from_storage(path)
+
+    async with httpx.AsyncClient(cookies=cookie_jar) as client:
+        response = await client.get(
+            "https://notebooklm.google.com/",
+            follow_redirects=True,
+            timeout=30.0,
+        )
+        response.raise_for_status()
+
+        # Save any refreshed tokens issued during redirect flows to storage
+        save_cookies_to_storage(client.cookies, path)
+
+    final_url = str(response.url)
+
+    # Check if we were redirected to login
+    if is_google_auth_redirect(final_url):
+        raise ValueError(
+            "Authentication expired or invalid. "
+            "Redirected to: " + final_url + "\n"
+            "Run 'notebooklm login' to re-authenticate."
+        )
+
+    csrf = extract_csrf_from_html(response.text, final_url)
+    session_id = extract_session_id_from_html(response.text, final_url)
+
+    logger.debug("Authentication tokens obtained successfully")
+    return csrf, session_id

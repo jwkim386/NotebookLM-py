@@ -142,8 +142,19 @@ def get_client(ctx) -> tuple[dict, str, str]:
         FileNotFoundError: If auth storage not found
     """
     storage_path = ctx.obj.get("storage_path") if ctx.obj else None
+
+    # Check explicitly that path exists and if so, fetch auth properly with domains
+    if not storage_path:
+        from ..paths import get_storage_path
+
+        storage_path = get_storage_path()
+
     cookies = load_auth_from_storage(storage_path)
-    csrf, session_id = run_async(fetch_tokens(cookies))
+
+    from ..auth import fetch_tokens_with_domains
+
+    csrf, session_id = run_async(fetch_tokens_with_domains(storage_path))
+
     return cookies, csrf, session_id
 
 
@@ -157,7 +168,15 @@ def get_auth_tokens(ctx) -> AuthTokens:
         AuthTokens ready for client construction
     """
     cookies, csrf, session_id = get_client(ctx)
-    return AuthTokens(cookies=cookies, csrf_token=csrf, session_id=session_id)
+    storage_path = ctx.obj.get("storage_path") if ctx.obj else None
+    if not storage_path:
+        from ..paths import get_storage_path
+
+        storage_path = get_storage_path()
+
+    return AuthTokens(
+        cookies=cookies, csrf_token=csrf, session_id=session_id, storage_path=storage_path
+    )
 
 
 # =============================================================================
